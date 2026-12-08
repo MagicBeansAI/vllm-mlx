@@ -43,6 +43,11 @@ CACHE_CORRUPTION_PATTERNS = [
 ]
 
 
+from .patches.mlx_lm_logits_processors import patch_mlx_lm_logits_processor_merge
+
+patch_mlx_lm_logits_processor_merge()
+
+
 def _normalize_logits_processors(logits_processors):
     """Normalize empty per-sequence processor slots to lists."""
     if logits_processors is None:
