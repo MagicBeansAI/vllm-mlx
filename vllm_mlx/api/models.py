@@ -181,6 +181,8 @@ class ChatCompletionRequest(BaseModel):
     min_p: float | None = None
     presence_penalty: float | None = None
     max_tokens: int | None = Field(default=None, gt=0)
+    # OpenAI's current name for max_tokens; max_tokens wins when both are set.
+    max_completion_tokens: int | None = Field(default=None, gt=0)
     stream: bool = False
     stream_options: StreamOptions | None = (
         None  # Streaming options (include_usage, etc.)
@@ -222,6 +224,12 @@ class ChatCompletionRequest(BaseModel):
     # Thinking token budget: cap reasoning tokens by forcing </think> when
     # budget exhausted (None = no budget, unlimited reasoning)
     thinking_token_budget: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _max_completion_tokens_as_max_tokens(self) -> "ChatCompletionRequest":
+        if self.max_tokens is None and self.max_completion_tokens is not None:
+            self.max_tokens = self.max_completion_tokens
+        return self
 
 
 class AssistantMessage(BaseModel):
