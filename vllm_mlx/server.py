@@ -5716,6 +5716,41 @@ def _make_release_cleanup(raw_request: Request | None):
 # =============================================================================
 
 
+class _FirstTokenLogprobs:
+    """Logits processor that records the first generated token's top-N log
+    probabilities (before temperature) and leaves the logits unchanged."""
+
+    def __init__(self, n):
+        self.n = n
+        self.top = None
+
+    def __call__(self, tokens, logits):
+        if self.top is None:
+            import mlx.core as mx
+
+            row = logits.reshape(-1, logits.shape[-1])[-1].astype(mx.float32)
+            lp = row - mx.logsumexp(row)
+            idx = mx.argpartition(-lp, kth=self.n - 1)[: self.n]
+            vals = lp[idx]
+            mx.eval(idx, vals)
+            self.top = sorted(zip(idx.tolist(), vals.tolist()), key=lambda p: -p[1])
+        return logits
+
+    def result(self, tokenizer):
+        if self.top is None:
+            return None
+        def text(token_id):
+            try:
+                return tokenizer.decode([token_id])
+            except Exception:
+                return str(token_id)
+        return {
+            "top_logprobs": [{text(t): lp for t, lp in self.top}],
+            "top_token_ids": [[t for t, _ in self.top]],
+            "top_token_logprobs": [[lp for _, lp in self.top]],
+        }
+
+
 @app.post(
     "/v1/completions", dependencies=[Depends(verify_api_key), Depends(check_rate_limit)]
 )
@@ -5810,6 +5845,9 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
             mllm_draft = getattr(request, "mllm_draft", None)
             if mllm_draft is not None:
                 generate_kwargs["mllm_draft"] = mllm_draft
+            capture = _FirstTokenLogprobs(request.logprobs) if request.logprobs else None
+            if capture is not None:
+                generate_kwargs["logits_processors"] = [capture]
             try:
                 if raw_request is None:
                     output = await engine.generate(**generate_kwargs)
@@ -5840,6 +5878,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
                     index=i,
                     text=output.text,
                     finish_reason=output.finish_reason,
+                    logprobs=capture.result(engine.tokenizer) if capture is not None else None,
                 )
             )
             total_completion_tokens += output.completion_tokens

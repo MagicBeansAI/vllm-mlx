@@ -330,6 +330,8 @@ class CompletionRequest(BaseModel):
     specprefill_backbone_pct: float | None = None
     # MLLM assistant-drafter per-request override (None = server default).
     mllm_draft: bool | None = None
+    # Top-N log probabilities of the first generated token (patch).
+    logprobs: int | None = Field(default=None, ge=1, le=64)
 
 
 class CompletionChoice(BaseModel):
@@ -338,6 +340,7 @@ class CompletionChoice(BaseModel):
     index: int = 0
     text: str
     finish_reason: str | None = "stop"
+    logprobs: dict | None = None
 
 
 class CompletionResponse(BaseModel):
