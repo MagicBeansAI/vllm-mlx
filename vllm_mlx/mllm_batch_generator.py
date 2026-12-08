@@ -3702,6 +3702,80 @@ def install_chunked_prefill_mllm(
         batch_gen._stats.generation_tokens += len(responses)
         return error_responses + responses
 
+    def _inline_short_pending(req) -> bool:
+        """Prefill pending short text-only requests now, ahead of the long
+        partial prefill. Returns True when any were added to the batch."""
+        inlined = False
+        # Process any short pending requests inline so they
+        # don't wait for the entire long prefill to finish.
+        # IMPORTANT: Only inline requests whose prompt fits
+        # within the inline limit (default: the chunk budget) —
+        # longer requests must wait for their own interleaved
+        # prefill (Phase 2).
+        if batch_gen.unprocessed_requests and getattr(
+            batch_gen, "_allow_mid_batch_extend", True
+        ):
+            _budget = getattr(
+                batch_gen,
+                "_chunked_prefill_inline_tokens",
+                batch_gen._chunked_prefill_budget,
+            )
+            short_reqs = []
+            reference = (
+                batch_gen.active_batch.requests[0]
+                if batch_gen.active_batch is not None
+                else req
+            )
+            for r in batch_gen.unprocessed_requests:
+                if r.images or r.videos:
+                    continue
+                if not batch_gen._compatible_pending_requests(
+                    [r], 1, reference=reference
+                ):
+                    continue
+                if r.input_ids is None:
+                    try:
+                        batch_gen._preprocess_request(r)
+                    except Exception as e:
+                        logger.error(
+                            "Failed to preprocess request %s: %s",
+                            r.request_id,
+                            type(e).__name__,
+                        )
+                        # Keep the iteration stable for other requests.
+                        batch_gen.unprocessed_requests = [
+                            pending
+                            for pending in batch_gen.unprocessed_requests
+                            if pending.uid != r.uid
+                        ]
+                        batch_gen._pending_error_responses.append(
+                            MLLMBatchResponse(
+                                uid=r.uid,
+                                request_id=r.request_id,
+                                token=0,
+                                logprobs=mx.zeros(1),
+                                finish_reason="error",
+                            )
+                        )
+                        continue
+                if r.input_ids is not None and r.input_ids.size <= _budget:
+                    short_reqs.append(r)
+            if short_reqs:
+                try:
+                    inlined = True
+                    new_batch = batch_gen._process_prompts(short_reqs)
+                    if new_batch is not None:
+                        if batch_gen.active_batch is not None:
+                            batch_gen.active_batch.extend(new_batch)
+                        else:
+                            batch_gen.active_batch = new_batch
+                except Exception as e:
+                    logger.warning(
+                        f"[chunked-prefill-mllm] Failed to process "
+                        f"inline short requests: {e}"
+                    )
+        return inlined
+
     def _chunked_next() -> List[MLLMBatchResponse]:
         """Interleaved prefill/decode: one prefill chunk + one gen step."""
 
@@ -3727,6 +3801,16 @@ def install_chunked_prefill_mllm(
                     )
                 )
                 return _generation_step()
+
+            # Short requests that arrived during the previous chunk go first:
+            # prefill them and return their tokens this step, before reading
+            # another chunk of the long prompt. At most every other step skips
+            # its chunk, so a steady stream of short requests cannot starve
+            # the long prefill.
+            if not partial.get("skipped_last") and _inline_short_pending(req):
+                partial["skipped_last"] = True
+                return _generation_step()
+            partial["skipped_last"] = False
 
             step = batch_gen._chunked_prefill_budget
             remaining = partial["remaining_ids"]
@@ -3789,73 +3873,7 @@ def install_chunked_prefill_mllm(
                 if partial["chunk_count"] % 4 == 0:
                     mx.clear_cache()
 
-                # Process any short pending requests inline so they
-                # don't wait for the entire long prefill to finish.
-                # IMPORTANT: Only inline requests whose prompt fits
-                # within the inline limit (default: the chunk budget) —
-                # longer requests must wait for their own interleaved
-                # prefill (Phase 2).
-                if batch_gen.unprocessed_requests and getattr(
-                    batch_gen, "_allow_mid_batch_extend", True
-                ):
-                    _budget = getattr(
-                        batch_gen,
-                        "_chunked_prefill_inline_tokens",
-                        batch_gen._chunked_prefill_budget,
-                    )
-                    short_reqs = []
-                    reference = (
-                        batch_gen.active_batch.requests[0]
-                        if batch_gen.active_batch is not None
-                        else req
-                    )
-                    for r in batch_gen.unprocessed_requests:
-                        if r.images or r.videos:
-                            continue
-                        if not batch_gen._compatible_pending_requests(
-                            [r], 1, reference=reference
-                        ):
-                            continue
-                        if r.input_ids is None:
-                            try:
-                                batch_gen._preprocess_request(r)
-                            except Exception as e:
-                                logger.error(
-                                    "Failed to preprocess request %s: %s",
-                                    r.request_id,
-                                    type(e).__name__,
-                                )
-                                # Keep the iteration stable for other requests.
-                                batch_gen.unprocessed_requests = [
-                                    pending
-                                    for pending in batch_gen.unprocessed_requests
-                                    if pending.uid != r.uid
-                                ]
-                                batch_gen._pending_error_responses.append(
-                                    MLLMBatchResponse(
-                                        uid=r.uid,
-                                        request_id=r.request_id,
-                                        token=0,
-                                        logprobs=mx.zeros(1),
-                                        finish_reason="error",
-                                    )
-                                )
-                                continue
-                        if r.input_ids is not None and r.input_ids.size <= _budget:
-                            short_reqs.append(r)
-                    if short_reqs:
-                        try:
-                            new_batch = batch_gen._process_prompts(short_reqs)
-                            if new_batch is not None:
-                                if batch_gen.active_batch is not None:
-                                    batch_gen.active_batch.extend(new_batch)
-                                else:
-                                    batch_gen.active_batch = new_batch
-                        except Exception as e:
-                            logger.warning(
-                                f"[chunked-prefill-mllm] Failed to process "
-                                f"inline short requests: {e}"
-                            )
+                _inline_short_pending(req)
 
                 # Deliver preprocessing errors even with no active decode batch.
                 return _generation_step()
