@@ -88,6 +88,9 @@ class MLLMSchedulerConfig:
     kv_cache_quantization_group_size: int = 64
     # Interleaved prefill/decode budget per step (0 = disabled, blocking prefill)
     chunked_prefill_tokens: int = 0
+    # Prompts up to this many tokens skip ahead between chunks of a long
+    # chunked prefill (0 = chunked_prefill_tokens).
+    chunked_prefill_inline_tokens: int = 0
     # Maximum KV cache size per sequence (0 = unbounded; >0 enables RotatingKVCache)
     max_kv_size: int = 0
     # SSD cold tier for the prefix cache (mirrors SchedulerConfig).
@@ -377,6 +380,7 @@ class MLLMScheduler:
                 install_chunked_prefill_mllm(
                     self.batch_generator,
                     budget=self.config.chunked_prefill_tokens,
+                    inline_tokens=self.config.chunked_prefill_inline_tokens,
                 )
 
             # Install MTP if enabled and language model supports it

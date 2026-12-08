@@ -12,6 +12,7 @@ def _serve_args(**overrides):
         "cache_memory_mb": None,
         "cache_memory_percent": 0.2,
         "chunked_prefill_tokens": 0,
+        "chunked_prefill_inline_tokens": 0,
         "completion_batch_size": 32,
         "continuous_batching": False,
         "default_min_p": None,

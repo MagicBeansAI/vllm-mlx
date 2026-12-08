@@ -115,6 +115,9 @@ class SchedulerConfig:
     # When enabled, large prompts are split into chunks so that active
     # generation requests are not starved during long prefills.
     chunked_prefill_tokens: int = 0
+    # Prompts up to this many tokens are prefilled between chunks of a long
+    # chunked prefill (0 = chunked_prefill_tokens).
+    chunked_prefill_inline_tokens: int = 0
 
     # Mid-prefill cache saving: save intermediate KV cache every N tokens
     # during chunked prefill. If the client disconnects mid-prefill, the

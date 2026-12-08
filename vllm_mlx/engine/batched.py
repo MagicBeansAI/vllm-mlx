@@ -495,6 +495,9 @@ class BatchedEngine(BaseEngine):
         chunked_prefill_tokens = getattr(
             self._scheduler_config, "chunked_prefill_tokens", 0
         )
+        chunked_prefill_inline_tokens = getattr(
+            self._scheduler_config, "chunked_prefill_inline_tokens", 0
+        )
 
         prefill_step_size = getattr(
             self._scheduler_config, "mllm_prefill_step_size", None
@@ -523,6 +526,7 @@ class BatchedEngine(BaseEngine):
             kv_cache_quantization_bits=kv_bits,
             kv_cache_quantization_group_size=kv_group_size,
             chunked_prefill_tokens=chunked_prefill_tokens,
+            chunked_prefill_inline_tokens=chunked_prefill_inline_tokens,
             max_kv_size=max_kv_size,
             ssd_cache_dir=ssd_cache_dir,
             ssd_cache_max_gb=ssd_cache_max_gb,

@@ -3570,6 +3570,7 @@ def install_mtp_mllm(
 def install_chunked_prefill_mllm(
     batch_gen: "MLLMBatchGenerator",
     budget: int = 1024,
+    inline_tokens: int = 0,
 ) -> None:
     """Install interleaved prefill/decode on an MLLMBatchGenerator.
 
@@ -3585,12 +3586,16 @@ def install_chunked_prefill_mllm(
     Args:
         batch_gen: The MLLMBatchGenerator to patch.
         budget: Max tokens to prefill per step (chunk size).
+        inline_tokens: Pending text-only requests whose prompt has at most
+            this many tokens are prefilled between chunks instead of waiting
+            for the long prefill to finish. 0 means ``budget``.
     """
     from mlx_lm.models.cache import make_prompt_cache
 
     _orig_next = batch_gen._next
     batch_gen._partial = None
     batch_gen._chunked_prefill_budget = budget
+    batch_gen._chunked_prefill_inline_tokens = inline_tokens if inline_tokens > 0 else budget
 
     logger.info(
         f"[chunked-prefill-mllm] Installing interleaved prefill/decode "
@@ -3787,12 +3792,17 @@ def install_chunked_prefill_mllm(
                 # Process any short pending requests inline so they
                 # don't wait for the entire long prefill to finish.
                 # IMPORTANT: Only inline requests whose prompt fits
-                # within the chunk budget — longer requests must wait
-                # for their own interleaved prefill (Phase 2).
+                # within the inline limit (default: the chunk budget) —
+                # longer requests must wait for their own interleaved
+                # prefill (Phase 2).
                 if batch_gen.unprocessed_requests and getattr(
                     batch_gen, "_allow_mid_batch_extend", True
                 ):
-                    _budget = batch_gen._chunked_prefill_budget
+                    _budget = getattr(
+                        batch_gen,
+                        "_chunked_prefill_inline_tokens",
+                        batch_gen._chunked_prefill_budget,
+                    )
                     short_reqs = []
                     reference = (
                         batch_gen.active_batch.requests[0]

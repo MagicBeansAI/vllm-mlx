@@ -336,6 +336,7 @@ def serve_command(args):
             max_cache_blocks=args.max_cache_blocks,
             # Chunked prefill
             chunked_prefill_tokens=args.chunked_prefill_tokens,
+            chunked_prefill_inline_tokens=getattr(args, "chunked_prefill_inline_tokens", 0),
             # MTP
             enable_mtp=args.enable_mtp,
             mtp_num_draft_tokens=args.mtp_num_draft_tokens,
@@ -1355,6 +1356,16 @@ Examples:
         default=0,
         help="Max prefill tokens per scheduler step (0=disabled). "
         "Prevents starvation of active requests during long prefills.",
+    )
+    serve_parser.add_argument(
+        "--chunked-prefill-inline-tokens",
+        type=int,
+        default=0,
+        help="Requests whose prompt has at most this many tokens are prefilled "
+        "between chunks of a long chunked prefill instead of waiting for it "
+        "to finish (0 = the chunk size, the old behaviour). Lets short "
+        "requests such as classifier calls skip ahead of a long chat prompt "
+        "while chunks stay small. Needs --chunked-prefill-tokens.",
     )
     # MTP (Multi-Token Prediction)
     serve_parser.add_argument(
