@@ -743,6 +743,114 @@ class _MTPStatsState:
     lock: Any = field(default_factory=Lock)
 
 
+def _sequence_prompt_tokens(sequence) -> int:
+    """Prompt tokens of a native mlx-lm unprocessed sequence tuple
+    ``(uid, segments, max_tokens, cache, tokens, sampler, processors, sm)``."""
+    try:
+        return sum(len(segment) for segment in sequence[1])
+    except Exception:
+        return 1 << 30
+
+
+def _install_native_skip_ahead(batch_gen: "BatchGenerator", inline_tokens: int) -> None:
+    """Let short prompts skip ahead of a long prompt on native mlx-lm.
+
+    The native BatchGenerator reads one chunk of every prompt in its prompt
+    batch per step, padded together, so a short request (a classifier or judge
+    call) that arrives while a long chat prompt is being read advances at the
+    long prompt's pace. When short sequences (at most ``inline_tokens`` prompt
+    tokens) are waiting and a prompt with more than that left is being read,
+    this sets the long prompt batch aside, reads the short prompts on their own
+    in one chunk and moves them to generation, then restores the long batch.
+    A short prompt skips ahead only when the prompt being read has more left
+    than it plus one chunk. At most every other step does this, so a stream of
+    short requests cannot starve the long prompt.
+    """
+    from collections import deque
+
+    from mlx_lm.generate import PromptProcessingBatch
+
+    original_next = batch_gen._next
+    batch_gen._skip_ahead_inline_tokens = inline_tokens
+    batch_gen._skip_ahead_last = False
+
+    def _longest_remaining() -> int:
+        longest = 0
+        for entry in batch_gen._currently_processing:
+            try:
+                longest = max(longest, entry[2] - entry[1])
+            except Exception:
+                continue
+        return longest
+
+    def _next_with_skip_ahead():
+        if (
+            batch_gen._skip_ahead_last
+            or len(batch_gen._prompt_batch) == 0
+            or not batch_gen._unprocessed_sequences
+        ):
+            batch_gen._skip_ahead_last = False
+            return original_next()
+        # A waiting prompt skips ahead when it is short (<= inline_tokens) and
+        # the prompt being read has more left than it plus one chunk, i.e.
+        # waiting would cost it at least a chunk of someone else's prefill.
+        longest = _longest_remaining()
+        step = batch_gen.prefill_step_size
+        short, rest = [], deque()
+        for sequence in batch_gen._unprocessed_sequences:
+            tokens = _sequence_prompt_tokens(sequence)
+            if tokens <= inline_tokens and longest > tokens + step:
+                short.append(sequence)
+            else:
+                rest.append(sequence)
+        if not short:
+            batch_gen._skip_ahead_last = False
+            return original_next()
+
+        saved = (
+            batch_gen._prompt_batch,
+            batch_gen._currently_processing,
+            batch_gen.prefill_step_size,
+        )
+        batch_gen._prompt_batch = PromptProcessingBatch.empty(
+            batch_gen.model, batch_gen.sampler, prefill_step_size=inline_tokens
+        )
+        batch_gen._currently_processing = []
+        batch_gen._unprocessed_sequences = deque(short)
+        batch_gen.prefill_step_size = max(inline_tokens, saved[2])
+        prompt_responses, generation_responses = [], []
+        try:
+            # Call 1 reads the short prompts; call 2 moves them to generation
+            # (computing their first token); call 3 is a generation-only step
+            # that emits that token now instead of after the next long chunk.
+            moved = False
+            for _ in range(4):
+                result = original_next()
+                if isinstance(result, tuple):
+                    prompt_responses.extend(result[0])
+                    generation_responses.extend(result[1])
+                else:
+                    generation_responses.extend(result or [])
+                if len(batch_gen._prompt_batch) == 0 and not batch_gen._unprocessed_sequences:
+                    if moved:
+                        break
+                    moved = True
+        finally:
+            leftover = list(batch_gen._unprocessed_sequences)
+            if len(batch_gen._prompt_batch) > 0:
+                # Not expected; keep the short prompts in flight with the long batch.
+                saved[0].extend(batch_gen._prompt_batch)
+                saved[1].extend(batch_gen._currently_processing)
+            batch_gen._prompt_batch, batch_gen._currently_processing = saved[0], saved[1]
+            batch_gen.prefill_step_size = saved[2]
+            batch_gen._unprocessed_sequences = deque(leftover) + rest
+        batch_gen._skip_ahead_last = True
+        logger.debug("[skip-ahead] moved %d short prompt(s) ahead of a long prefill", len(short))
+        return prompt_responses, generation_responses
+
+    batch_gen._next = _next_with_skip_ahead
+
+
 def _configure_chunked_prefill(
     scheduler: "Scheduler",
     batch_gen: "BatchGenerator",
@@ -800,6 +908,13 @@ def _configure_chunked_prefill(
             "budget=%s tokens per step",
             budget,
         )
+        inline_tokens = getattr(scheduler.config, "chunked_prefill_inline_tokens", 0)
+        if inline_tokens > 0:
+            _install_native_skip_ahead(batch_gen, inline_tokens)
+            logger.info(
+                "Short prompts up to %s tokens skip ahead of long prefills",
+                inline_tokens,
+            )
         return
 
     logger.warning(
